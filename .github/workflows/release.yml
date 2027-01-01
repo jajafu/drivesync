@@ -31,19 +31,38 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
-      - name: Verify required secrets are configured
+      - name: Resolve private release repository & decode keystore
+        id: signing
         env:
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          RELEASE_REPO: ${{ secrets.RELEASE_REPO }}
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 || secrets.GMS_RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD || secrets.GMS_RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS || secrets.GMS_RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD || secrets.GMS_RELEASE_KEY_PASSWORD }}
+          RELEASE_REPO_INPUT: ${{ secrets.RELEASE_REPO }}
+          GMS_UPDATER_API_BASE: ${{ secrets.GMS_UPDATER_API_BASE }}
           GMS_RELEASE_TOKEN: ${{ secrets.GMS_RELEASE_TOKEN }}
           GMS_UPDATER_TOKEN: ${{ secrets.GMS_UPDATER_TOKEN }}
         run: |
-          for var in KEYSTORE_PASSWORD RELEASE_REPO GMS_RELEASE_TOKEN GMS_UPDATER_TOKEN; do
-            if [ -z "${!var}" ]; then
-              echo "::error::Missing required GitHub Secret: $var"
+          set -euo pipefail
+
+          TARGET_REPO="$RELEASE_REPO_INPUT"
+          if [ -z "$TARGET_REPO" ] && [ -n "$GMS_UPDATER_API_BASE" ]; then
+            NORMALIZED="${GMS_UPDATER_API_BASE%/}"
+            API_PREFIX="https://api.github.com/repos/"
+            TARGET_REPO="${NORMALIZED#$API_PREFIX}"
+          fi
+
+          for var_name in RELEASE_KEYSTORE_BASE64 RELEASE_STORE_PASSWORD RELEASE_KEY_ALIAS RELEASE_KEY_PASSWORD TARGET_REPO GMS_RELEASE_TOKEN GMS_UPDATER_TOKEN; do
+            if [ -z "${!var_name}" ]; then
+              echo "::error::Missing required GitHub Secret ($var_name)."
               exit 1
             fi
           done
+
+          echo "::add-mask::$TARGET_REPO"
+          echo "release_repo=${TARGET_REPO}" >> "$GITHUB_OUTPUT"
+
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "${{ runner.temp }}/release.jks"
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -54,93 +73,43 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Prepare release signing keystore in private repository
-        env:
-          RELEASE_REPO: ${{ secrets.RELEASE_REPO }}
-          GMS_RELEASE_TOKEN: ${{ secrets.GMS_RELEASE_TOKEN }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS_INPUT: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD_INPUT: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          KEY_ALIAS="${KEY_ALIAS_INPUT:-drivesync}"
-          KEY_PASS="${KEY_PASSWORD_INPUT:-$KEYSTORE_PASSWORD}"
-          PRIV_DIR="${{ runner.temp }}/private-release-repo"
-          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GMS_RELEASE_TOKEN" | base64 -w 0)"
-
-          rm -rf "$PRIV_DIR"
-          git -c "http.extraheader=$AUTH_HEADER" clone "https://github.com/${RELEASE_REPO}.git" "$PRIV_DIR"
-
-          mkdir -p "$PRIV_DIR/signing"
-          KEYSTORE_FILE="$PRIV_DIR/signing/drivesync-release.jks"
-          SHA1_FILE="$PRIV_DIR/signing/SHA1.txt"
-
-          if [ ! -f "$KEYSTORE_FILE" ]; then
-            echo "No existing keystore found in private repo; generating a new PKCS12 release keystore..."
-            keytool -genkeypair \
-              -storetype PKCS12 \
-              -keystore "$KEYSTORE_FILE" \
-              -alias "$KEY_ALIAS" \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -storepass "$KEYSTORE_PASSWORD" \
-              -keypass "$KEY_PASS" \
-              -dname "CN=DriveSync, OU=Personal, O=DriveSync, L=Taipei, ST=Taiwan, C=TW" \
-              >/dev/null 2>&1
-
-            # Save SHA-1 ONLY inside the private repository (never printed to public logs)
-            keytool -list -v \
-              -keystore "$KEYSTORE_FILE" \
-              -alias "$KEY_ALIAS" \
-              -storepass "$KEYSTORE_PASSWORD" \
-              | grep -E "SHA1:|SHA256:" > "$SHA1_FILE"
-
-            cd "$PRIV_DIR"
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            if ! git rev-parse --verify HEAD >/dev/null 2>&1; then
-              git checkout -B main
-            fi
-            git add signing/drivesync-release.jks signing/SHA1.txt
-            git commit -m "chore: initialize DriveSync release signing keystore"
-            git -c "http.extraheader=$AUTH_HEADER" push -u origin HEAD
-            echo "Keystore generated and stored privately. Check signing/SHA1.txt in your private release repo."
-          else
-            echo "Reusing existing release keystore from private repository."
-          fi
-
-          cp "$KEYSTORE_FILE" "${{ runner.temp }}/release.jks"
-
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
       - name: Run unit tests & build signed Release APK
         env:
           RELEASE_KEYSTORE_PATH: ${{ runner.temp }}/release.jks
-          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          RELEASE_KEY_ALIAS: ${{ secrets.KEY_ALIAS || 'drivesync' }}
-          RELEASE_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || secrets.KEYSTORE_PASSWORD }}
-          UPDATE_REPO: ${{ secrets.RELEASE_REPO }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD || secrets.GMS_RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS || secrets.GMS_RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD || secrets.GMS_RELEASE_KEY_PASSWORD }}
+          UPDATE_REPO: ${{ steps.signing.outputs.release_repo }}
           UPDATE_TOKEN: ${{ secrets.GMS_UPDATER_TOKEN }}
         run: |
           ./gradlew testDebugUnitTest assembleRelease -PversionName="${{ steps.version.outputs.version }}"
 
-      - name: Prepare Release APK artifact
-        run: |
-          mkdir -p release-output
-          cp app/build/outputs/apk/release/app-release.apk "release-output/DriveSync-${{ steps.version.outputs.tag }}.apk"
-
-      - name: Clean up temporary keystore files
+      - name: Clean up temporary keystore
         if: always()
-        run: rm -rf "${{ runner.temp }}/release.jks" "${{ runner.temp }}/private-release-repo"
+        run: rm -f "${{ runner.temp }}/release.jks"
 
+      # Never upload the signed APK as a public Actions artifact:
+      # it is signed with the private release key and embeds the private updater token.
       - name: Publish signed APK to PRIVATE release repository only
-        uses: softprops/action-gh-release@v2
-        with:
-          repository: ${{ secrets.RELEASE_REPO }}
-          token: ${{ secrets.GMS_RELEASE_TOKEN }}
-          tag_name: ${{ steps.version.outputs.tag }}
-          name: DriveSync ${{ steps.version.outputs.tag }}
-          body: "DriveSync ${{ steps.version.outputs.tag }} signed release build from `${{ github.repository }}`."
-          files: release-output/DriveSync-${{ steps.version.outputs.tag }}.apk
+        env:
+          GH_TOKEN: ${{ secrets.GMS_RELEASE_TOKEN }}
+          RELEASE_REPO: ${{ steps.signing.outputs.release_repo }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          APK_NAME="DriveSync-${TAG}.apk"
+          APK_PATH="${{ runner.temp }}/${APK_NAME}"
+          cp app/build/outputs/apk/release/app-release.apk "$APK_PATH"
+
+          if gh release view "$TAG" --repo "$RELEASE_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_PATH" --repo "$RELEASE_REPO" --clobber
+          else
+            gh release create "$TAG" "$APK_PATH" \
+              --repo "$RELEASE_REPO" \
+              --title "DriveSync ${TAG}" \
+              --notes "DriveSync ${TAG} signed release build from \`${{ github.repository }}\`." \
+              --latest
+          fi
