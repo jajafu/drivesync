@@ -4,9 +4,9 @@ import com.drivesync.app.data.DriveAccountInfo
 import com.drivesync.app.data.DriveFileItem
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
-import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -287,19 +287,11 @@ class GoogleDriveClient {
             .addQueryParameter("fields", FILE_FIELDS)
             .build()
 
-        val metadataPart = MultipartBody.Part.create(
-            Headers.headersOf("Content-Type", "application/json; charset=UTF-8"),
-            metadata.toString().toRequestBody(JSON_MEDIA_TYPE)
+        val multipartBody = buildMultipartUploadBody(
+            metadataJson = metadata.toString(),
+            localFile = localFile,
+            mimeType = mimeType
         )
-        val filePart = MultipartBody.Part.create(
-            Headers.headersOf("Content-Type", mimeType),
-            localFile.asRequestBody(mimeType.toMediaType())
-        )
-        val multipartBody = MultipartBody.Builder()
-            .setType("multipart/related".toMediaType())
-            .addPart(metadataPart)
-            .addPart(filePart)
-            .build()
 
         val reqBuilder = Request.Builder()
             .url(url)
@@ -360,8 +352,9 @@ class GoogleDriveClient {
             }
         }
 
+        val safeMediaType = mimeType.toMediaTypeOrNull() ?: OCTET_STREAM_MEDIA_TYPE
         val fileBody = object : RequestBody() {
-            override fun contentType() = mimeType.toMediaType()
+            override fun contentType() = safeMediaType
             override fun contentLength() = localFile.length()
             override fun writeTo(sink: BufferedSink) {
                 localFile.source().use { source ->
@@ -541,6 +534,21 @@ class GoogleDriveClient {
         private const val MAX_RETRIES = 4
         private const val BASE_RETRY_DELAY_MS = 500L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val OCTET_STREAM_MEDIA_TYPE = "application/octet-stream".toMediaType()
+        private val MULTIPART_RELATED_MEDIA_TYPE = "multipart/related".toMediaType()
+
+        internal fun buildMultipartUploadBody(
+            metadataJson: String,
+            localFile: File,
+            mimeType: String
+        ): MultipartBody {
+            val fileMediaType = mimeType.toMediaTypeOrNull() ?: OCTET_STREAM_MEDIA_TYPE
+            return MultipartBody.Builder()
+                .setType(MULTIPART_RELATED_MEDIA_TYPE)
+                .addPart(metadataJson.toRequestBody(JSON_MEDIA_TYPE))
+                .addPart(localFile.asRequestBody(fileMediaType))
+                .build()
+        }
 
         fun formatRfc3339(epochMillis: Long): String {
             val safeMs = if (epochMillis > 0L) epochMillis else System.currentTimeMillis()

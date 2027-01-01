@@ -5,7 +5,7 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val appVersionName: String = (findProperty("versionName") as String?)?.removePrefix("v") ?: "1.0.4"
+val appVersionName: String = (findProperty("versionName") as String?)?.removePrefix("v") ?: "1.0.5"
 val appVersionCode: Int = (findProperty("versionCode") as String?)?.toIntOrNull()
     ?: run {
         val parts = appVersionName.substringBefore("-").split(".").mapNotNull { it.toIntOrNull() }
