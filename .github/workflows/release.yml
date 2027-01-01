@@ -33,15 +33,12 @@ jobs:
 
       - name: Verify required secrets are configured
         env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           RELEASE_REPO: ${{ secrets.RELEASE_REPO }}
           GMS_RELEASE_TOKEN: ${{ secrets.GMS_RELEASE_TOKEN }}
           GMS_UPDATER_TOKEN: ${{ secrets.GMS_UPDATER_TOKEN }}
         run: |
-          for var in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD RELEASE_REPO GMS_RELEASE_TOKEN GMS_UPDATER_TOKEN; do
+          for var in KEYSTORE_PASSWORD RELEASE_REPO GMS_RELEASE_TOKEN GMS_UPDATER_TOKEN; do
             if [ -z "${!var}" ]; then
               echo "::error::Missing required GitHub Secret: $var"
               exit 1
@@ -57,11 +54,63 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Decode release keystore
+      - name: Prepare release signing keystore in private repository
         env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          RELEASE_REPO: ${{ secrets.RELEASE_REPO }}
+          GMS_RELEASE_TOKEN: ${{ secrets.GMS_RELEASE_TOKEN }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS_INPUT: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD_INPUT: ${{ secrets.KEY_PASSWORD }}
         run: |
-          echo "$KEYSTORE_BASE64" | base64 --decode > "${{ runner.temp }}/release.jks"
+          set -euo pipefail
+          KEY_ALIAS="${KEY_ALIAS_INPUT:-drivesync}"
+          KEY_PASS="${KEY_PASSWORD_INPUT:-$KEYSTORE_PASSWORD}"
+          PRIV_DIR="${{ runner.temp }}/private-release-repo"
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GMS_RELEASE_TOKEN" | base64 -w 0)"
+
+          rm -rf "$PRIV_DIR"
+          git -c "http.extraheader=$AUTH_HEADER" clone "https://github.com/${RELEASE_REPO}.git" "$PRIV_DIR"
+
+          mkdir -p "$PRIV_DIR/signing"
+          KEYSTORE_FILE="$PRIV_DIR/signing/drivesync-release.jks"
+          SHA1_FILE="$PRIV_DIR/signing/SHA1.txt"
+
+          if [ ! -f "$KEYSTORE_FILE" ]; then
+            echo "No existing keystore found in private repo; generating a new PKCS12 release keystore..."
+            keytool -genkeypair \
+              -storetype PKCS12 \
+              -keystore "$KEYSTORE_FILE" \
+              -alias "$KEY_ALIAS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "$KEYSTORE_PASSWORD" \
+              -keypass "$KEY_PASS" \
+              -dname "CN=DriveSync, OU=Personal, O=DriveSync, L=Taipei, ST=Taiwan, C=TW" \
+              >/dev/null 2>&1
+
+            # Save SHA-1 ONLY inside the private repository (never printed to public logs)
+            keytool -list -v \
+              -keystore "$KEYSTORE_FILE" \
+              -alias "$KEY_ALIAS" \
+              -storepass "$KEYSTORE_PASSWORD" \
+              | grep -E "SHA1:|SHA256:" > "$SHA1_FILE"
+
+            cd "$PRIV_DIR"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            if ! git rev-parse --verify HEAD >/dev/null 2>&1; then
+              git checkout -B main
+            fi
+            git add signing/drivesync-release.jks signing/SHA1.txt
+            git commit -m "chore: initialize DriveSync release signing keystore"
+            git -c "http.extraheader=$AUTH_HEADER" push -u origin HEAD
+            echo "Keystore generated and stored privately. Check signing/SHA1.txt in your private release repo."
+          else
+            echo "Reusing existing release keystore from private repository."
+          fi
+
+          cp "$KEYSTORE_FILE" "${{ runner.temp }}/release.jks"
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
@@ -70,8 +119,8 @@ jobs:
         env:
           RELEASE_KEYSTORE_PATH: ${{ runner.temp }}/release.jks
           RELEASE_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          RELEASE_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          RELEASE_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.KEY_ALIAS || 'drivesync' }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || secrets.KEYSTORE_PASSWORD }}
           UPDATE_REPO: ${{ secrets.RELEASE_REPO }}
           UPDATE_TOKEN: ${{ secrets.GMS_UPDATER_TOKEN }}
         run: |
@@ -82,9 +131,9 @@ jobs:
           mkdir -p release-output
           cp app/build/outputs/apk/release/app-release.apk "release-output/DriveSync-${{ steps.version.outputs.tag }}.apk"
 
-      - name: Remove temporary keystore
+      - name: Clean up temporary keystore files
         if: always()
-        run: rm -f "${{ runner.temp }}/release.jks"
+        run: rm -rf "${{ runner.temp }}/release.jks" "${{ runner.temp }}/private-release-repo"
 
       - name: Publish signed APK to PRIVATE release repository only
         uses: softprops/action-gh-release@v2

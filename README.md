@@ -56,51 +56,38 @@
 
 ---
 
-## GitHub Actions 私人發佈設定步驟
+## GitHub Actions 私人發佈設定步驟（免本機存 JKS、免轉 Base64）
 
-### 步驟 1：建立一個私人 Repo 存放 Release APK
-在 GitHub 建立一個 **Private** 儲存庫，例如：`jajafu/drivesync-releases`（建好時勾選建立一個空白 README 即可）。
+本專案的 `.github/workflows/release.yml` 會在**第一次發佈時自動在雲端產生 Release `.jks` 金鑰**，並安全存進您的**私人 Repo**（`signing/drivesync-release.jks` 與 `signing/SHA1.txt`，絕不印出於公開日誌）；之後每次發版皆會自動沿用同一把金鑰簽章！
 
-### 步驟 2：產生專屬 Release 簽章金鑰（請妥善備份，切勿放入 Git）
+### 步驟 1：建立一個私人 Repo 存放 Release APK 與簽章金鑰
+在 GitHub 建立一個 **Private** 儲存庫，例如：`jajafu/drivesync-releases`。
 
-```powershell
-# 產生 Release 金鑰
-& "C:\Program Files\Android\Android Studio1\jbr\bin\keytool.exe" "-J-Duser.language=en" -genkeypair -v -keystore "$env:USERPROFILE\drivesync-release.jks" -alias drivesync -keyalg RSA -keysize 2048 -validity 10000
+### 步驟 2：設定 2 把最小權限的 Fine-Grained Personal Access Token
+在 GitHub → **Settings → Developer settings → Personal access tokens → Fine-grained tokens**，將以下兩把 Token 的 **Repository access** 加入 `jajafu/drivesync-releases`：
+1. **`GMS_RELEASE_TOKEN`**：`Contents: Read and write`（給 GitHub Actions 讀寫簽章金鑰與發佈 APK）
+2. **`GMS_UPDATER_TOKEN`**：`Contents: Read-only`（給 App 檢查與下載更新 APK）
 
-# 取得 SHA-1，新增至 Google Cloud Console 的 Android OAuth 用戶端
-& "C:\Program Files\Android\Android Studio1\jbr\bin\keytool.exe" "-J-Duser.language=en" -list -v -keystore "$env:USERPROFILE\drivesync-release.jks" -alias drivesync | Select-String "SHA1:"
-
-# 轉成 Base64 複製到剪貼簿
-[Convert]::ToBase64String([IO.File]::ReadAllBytes("$env:USERPROFILE\drivesync-release.jks")) | Set-Clipboard
-```
-
-### 步驟 3：建立 2 把最小權限的 Fine-Grained Personal Access Token
-至 GitHub → **Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token**：
-1. **CI 發佈專用 Token（`GMS_RELEASE_TOKEN`）**：
-   - Repository access：**Only select repositories** → 加入 `jajafu/drivesync-releases`
-   - Permissions → **Contents: Read and write**
-2. **App 唯讀更新 Token（`GMS_UPDATER_TOKEN`）**：
-   - Repository access：**Only select repositories** → 加入 `jajafu/drivesync-releases`
-   - Permissions → **Contents: Read-only**（僅能檢查／下載 Release，完全無法修改任何程式）
-
-### 步驟 4：在公開 Repo 設定 7 個 GitHub Actions Secrets
-前往 `https://github.com/jajafu/drivesync/settings/secrets/actions` 新增：
-- `KEYSTORE_BASE64`：步驟 2 複製的 Base64 字串
-- `KEYSTORE_PASSWORD`：金鑰庫密碼
-- `KEY_ALIAS`：`drivesync`
-- `KEY_PASSWORD`：金鑰密碼
+### 步驟 3：在公開 Repo 只需設定 4 個 GitHub Actions Secrets
+前往 `https://github.com/jajafu/drivesync/settings/secrets/actions` 新增以下 **4 個** Secrets（不需要本機金鑰、不需要 Base64）：
+- `KEYSTORE_PASSWORD`：自訂一組強密碼（至少 6 個字元，用於加密／解鎖雲端自動產生的 `.jks`）
 - `RELEASE_REPO`：`jajafu/drivesync-releases`（您的私人 Repo）
-- `GMS_RELEASE_TOKEN`：步驟 3 的「Read and write」Token
-- `GMS_UPDATER_TOKEN`：步驟 3 的「Read-only」Token
+- `GMS_RELEASE_TOKEN`：`Read and write` Token
+- `GMS_UPDATER_TOKEN`：`Read-only` Token
 
-### 步驟 5：推送版本標籤自動發佈至私人 Repo
+*(選填：`KEY_ALIAS` 預設為 `drivesync`，`KEY_PASSWORD` 預設與 `KEYSTORE_PASSWORD` 相同，可不必另外建立。)*
+
+### 步驟 4：推送第一個版本標籤並登記 SHA-1
 
 ```powershell
 git tag v1.0.1
 git push origin v1.0.1
 ```
 
-完成後，請至 `https://github.com/jajafu/drivesync-releases/releases` 下載第一次的 `DriveSync-v1.0.1.apk` 安裝到手機（移除舊的 Debug 版）。以後每次推出新版 tag（`v1.0.2`、`v1.0.3`…），手機上的 DriveSync 會自動透過私人通道下載並一鍵更新！
+1. 第一次執行完成後，請打開您的**私人 Repo** `https://github.com/jajafu/drivesync-releases` → 查看 **`signing/SHA1.txt`** 裡的 `SHA1:` 指紋。
+2. 將該 SHA-1 新增到 Google Cloud Console 的 Android OAuth 用戶端（套件名稱：`com.drivesync.app`）。
+3. 從私人 Repo 的 Releases 下載安裝 `DriveSync-v1.0.1.apk`（若先前裝過 Debug 版請先移除）。
+4. 之後每次發佈新 tag（`v1.0.2`、`v1.0.3`…），CI 會自動沿用同一把金鑰簽章，手機上的 DriveSync 便能直接透過私人通道一鍵在線更新！
 
 > 若未來 Fine-Grained Token 到期更換，不需要重新編譯，可直接在 App 的「設定 → 應用程式更新 → 更新通道設定」貼上新 Token 即可。
 
