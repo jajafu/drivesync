@@ -11,6 +11,7 @@ import com.drivesync.app.data.SyncRepository
 import com.drivesync.app.data.SyncTask
 import com.drivesync.app.data.SyncedEntry
 import com.drivesync.app.data.TargetType
+import com.drivesync.app.debug.WirelessDebugPortRecorder
 import com.drivesync.app.drive.GoogleDriveClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -36,7 +37,8 @@ class SyncEngine(
     private val context: Context,
     private val repository: SyncRepository,
     private val authManager: GoogleDriveAuthManager,
-    private val driveClient: GoogleDriveClient
+    private val driveClient: GoogleDriveClient,
+    private val wirelessDebugRecorder: WirelessDebugPortRecorder? = null
 ) {
     private val syncMutex = Mutex()
 
@@ -75,6 +77,26 @@ class SyncEngine(
             }
 
             try {
+                if (wirelessDebugRecorder?.isEnabled() == true) {
+                    val targetDir = when (task.targetType) {
+                        TargetType.FOLDER -> File(task.localPath)
+                        TargetType.FILE -> File(task.localPath).parentFile
+                    }
+                    val preSyncSummary = runCatching {
+                        wirelessDebugRecorder.execute(
+                            targetDirs = listOfNotNull(targetDir),
+                            onPhaseUpdate = { phase ->
+                                repository.setActiveProgress(
+                                    SyncProgress(task.id, task.name, phase, 0, 0)
+                                )
+                            }
+                        )
+                    }.getOrElse { e ->
+                        "前置無線偵錯記錄失敗：${e.localizedMessage ?: e.javaClass.simpleName}"
+                    }
+                    detailLines += "無線偵錯記錄：$preSyncSummary"
+                }
+
                 repository.setActiveProgress(
                     SyncProgress(task.id, task.name, "正在驗證 Google 帳號...", 0, 0)
                 )

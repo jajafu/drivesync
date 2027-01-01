@@ -10,6 +10,7 @@ import com.drivesync.app.DriveSyncApp
 import com.drivesync.app.auth.AuthFlowResult
 import com.drivesync.app.data.DriveFileItem
 import com.drivesync.app.data.SyncTask
+import com.drivesync.app.data.TargetType
 import com.drivesync.app.update.AppReleaseInfo
 import com.drivesync.app.update.UpdateCheckResult
 import kotlinx.coroutines.Dispatchers
@@ -50,6 +51,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val schedulerMode = app.scheduler.mode
     val isSignedIn = app.authManager.isSignedIn
     val accountInfo = app.authManager.accountInfo
+    val wirelessDebugState = app.wirelessDebugRecorder.state
 
     private val _consentPendingIntent = MutableSharedFlow<PendingIntent>(extraBufferCapacity = 1)
     val consentPendingIntent: SharedFlow<PendingIntent> = _consentPendingIntent.asSharedFlow()
@@ -328,5 +330,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             statusText = "已重設為預設通道"
         )
         showMessage("已還原預設更新通道")
+    }
+
+    fun setWirelessDebugEnabled(enabled: Boolean) {
+        app.wirelessDebugRecorder.setEnabled(enabled)
+    }
+
+    fun runWirelessDebugNow() {
+        if (app.wirelessDebugRecorder.state.value.isRunning) return
+        viewModelScope.launch {
+            val targetDirs = withContext(Dispatchers.IO) {
+                val allTasks = app.repository.getAllTasksNow()
+                val enabledFolderDirs = allTasks
+                    .filter { it.enabled && it.targetType == TargetType.FOLDER }
+                    .map { File(it.localPath) }
+                when {
+                    enabledFolderDirs.isNotEmpty() -> enabledFolderDirs
+                    else -> {
+                        val anyFolderDirs = allTasks
+                            .filter { it.targetType == TargetType.FOLDER }
+                            .map { File(it.localPath) }
+                        if (anyFolderDirs.isNotEmpty()) {
+                            anyFolderDirs
+                        } else {
+                            allTasks.mapNotNull { File(it.localPath).parentFile }
+                        }
+                    }
+                }
+            }
+            val result = app.wirelessDebugRecorder.execute(targetDirs)
+            _snackbarMessage.emit("無線偵錯記錄完成：$result")
+        }
     }
 }

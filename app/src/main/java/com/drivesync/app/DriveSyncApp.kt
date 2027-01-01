@@ -4,6 +4,7 @@ import android.app.Application
 import com.drivesync.app.auth.GoogleDriveAuthManager
 import com.drivesync.app.data.DriveSyncDatabase
 import com.drivesync.app.data.SyncRepository
+import com.drivesync.app.debug.WirelessDebugPortRecorder
 import com.drivesync.app.drive.GoogleDriveClient
 import com.drivesync.app.scheduler.SyncScheduler
 import com.drivesync.app.sync.SyncEngine
@@ -23,6 +24,9 @@ class DriveSyncApp : Application() {
     lateinit var authManager: GoogleDriveAuthManager
         private set
 
+    lateinit var wirelessDebugRecorder: WirelessDebugPortRecorder
+        private set
+
     lateinit var syncEngine: SyncEngine
         private set
 
@@ -38,7 +42,8 @@ class DriveSyncApp : Application() {
         repository = SyncRepository(database)
         driveClient = GoogleDriveClient()
         authManager = GoogleDriveAuthManager(this, driveClient)
-        syncEngine = SyncEngine(this, repository, authManager, driveClient)
+        wirelessDebugRecorder = WirelessDebugPortRecorder(this)
+        syncEngine = SyncEngine(this, repository, authManager, driveClient, wirelessDebugRecorder)
         scheduler = SyncScheduler(this, repository)
         updateManager = AppUpdateManager(this)
         scheduler.reconcile()

@@ -79,6 +79,7 @@ import com.drivesync.app.data.DriveAccountInfo
 import com.drivesync.app.data.SyncLogEntry
 import com.drivesync.app.data.SyncProgress
 import com.drivesync.app.data.SyncTask
+import com.drivesync.app.debug.WirelessDebugState
 import com.drivesync.app.scheduler.SchedulerMode
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -107,6 +108,7 @@ fun DriveSyncRootScreen(
     val accountInfo by viewModel.accountInfo.collectAsState()
     val isAuthBusy by viewModel.isAuthBusy.collectAsState()
     val updateState by viewModel.updateState.collectAsState()
+    val wirelessDebugState by viewModel.wirelessDebugState.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
     var selectedTab by remember { mutableIntStateOf(0) }
@@ -212,6 +214,7 @@ fun DriveSyncRootScreen(
                     accountInfo = accountInfo,
                     permissionStatus = permissionStatus,
                     updateState = updateState,
+                    wirelessDebugState = wirelessDebugState,
                     onRequestAllFilesAccess = onRequestAllFilesAccess,
                     onRequestNotificationPermission = onRequestNotificationPermission,
                     onRequestIgnoreBatteryOptimization = onRequestIgnoreBatteryOptimization
@@ -738,6 +741,7 @@ private fun SettingsTab(
     accountInfo: DriveAccountInfo?,
     permissionStatus: PermissionStatusState,
     updateState: UpdateUiState,
+    wirelessDebugState: WirelessDebugState,
     onRequestAllFilesAccess: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onRequestIgnoreBatteryOptimization: () -> Unit
@@ -841,6 +845,75 @@ private fun SettingsTab(
                     actionLabel = "設定",
                     onAction = onRequestIgnoreBatteryOptimization
                 )
+            }
+        }
+
+        // 2.5 Pre-sync wireless debugging & port recorder card
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "同步前自動開啟無線偵錯並記錄連線埠",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "定時同步上傳前自動開啟無線偵錯、等待 10 秒並掃描本機 30000–49999 連線埠寫入 x60-port.txt",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(
+                        checked = wirelessDebugState.enabled,
+                        onCheckedChange = { viewModel.setWirelessDebugEnabled(it) }
+                    )
+                }
+
+                val lastTimePrefix = if (wirelessDebugState.lastRunAtMs > 0L) {
+                    "上次執行：${formatDateTime(wirelessDebugState.lastRunAtMs)} · "
+                } else {
+                    "上次執行："
+                }
+                Text(
+                    text = "$lastTimePrefix${wirelessDebugState.lastStatusText}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                if (wirelessDebugState.isRunning) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    if (wirelessDebugState.progressText.isNotBlank()) {
+                        Text(
+                            text = wirelessDebugState.progressText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = { viewModel.runWirelessDebugNow() },
+                    enabled = !wirelessDebugState.isRunning
+                ) {
+                    if (wirelessDebugState.isRunning) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("執行中...")
+                    } else {
+                        Text("立即執行一次")
+                    }
+                }
             }
         }
 
