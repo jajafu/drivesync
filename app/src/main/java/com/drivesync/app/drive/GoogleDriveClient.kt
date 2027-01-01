@@ -2,11 +2,16 @@ package com.drivesync.app.drive
 
 import com.drivesync.app.data.DriveAccountInfo
 import com.drivesync.app.data.DriveFileItem
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
+import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
 import okio.source
@@ -18,7 +23,13 @@ import java.io.IOException
 import java.net.URLConnection
 import java.time.Instant
 import java.time.format.DateTimeFormatter
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.random.Random
 
 data class RemoteTreeSnapshot(
     val files: Map<String, DriveFileItem>,
@@ -26,9 +37,21 @@ data class RemoteTreeSnapshot(
     val skippedGoogleDocs: List<String>
 )
 
+private class RetryableDriveException(
+    val code: Int,
+    message: String
+) : IOException(message)
+
 class GoogleDriveClient {
 
     private val client = OkHttpClient.Builder()
+        .dispatcher(
+            Dispatcher().apply {
+                maxRequests = 32
+                maxRequestsPerHost = 16
+            }
+        )
+        .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .writeTimeout(120, TimeUnit.SECONDS)
@@ -106,38 +129,80 @@ class GoogleDriveClient {
         rootFolderId: String,
         ignoreHidden: Boolean = true
     ): RemoteTreeSnapshot {
-        val files = mutableMapOf<String, DriveFileItem>()
-        val folders = mutableMapOf<String, DriveFileItem>()
-        val skippedDocs = mutableListOf<String>()
+        val files = ConcurrentHashMap<String, DriveFileItem>()
+        val folders = ConcurrentHashMap<String, DriveFileItem>()
+        val skippedDocs = Collections.synchronizedList(mutableListOf<String>())
+        val executor = Executors.newFixedThreadPool(LIST_CONCURRENCY)
+        val pending = AtomicInteger(0)
+        val firstError = AtomicReference<Throwable?>(null)
+        val monitor = Object()
 
-        fun walk(parentId: String, prefix: String) {
-            val children = listChildren(accessToken, parentId)
-            for (child in children) {
-                if (ignoreHidden && child.name.startsWith(".")) {
-                    continue
-                }
-                val relPath = if (prefix.isEmpty()) child.name else "$prefix/${child.name}"
-                when {
-                    child.isFolder -> {
-                        folders[relPath] = child
-                        walk(child.id, relPath)
-                    }
-                    child.isGoogleWorkspaceNative -> {
-                        skippedDocs += relPath
-                    }
-                    else -> {
-                        // If duplicate names exist on Drive, prefer the most recently modified
-                        val existing = files[relPath]
-                        if (existing == null || child.modifiedTimeMs >= existing.modifiedTimeMs) {
-                            files[relPath] = child
+        fun finishOne() {
+            if (pending.decrementAndGet() == 0) {
+                synchronized(monitor) { monitor.notifyAll() }
+            }
+        }
+
+        fun submitWalk(parentId: String, prefix: String) {
+            if (firstError.get() != null) return
+            pending.incrementAndGet()
+            executor.execute {
+                try {
+                    if (firstError.get() != null) return@execute
+                    val children = listChildren(accessToken, parentId)
+                    for (child in children) {
+                        if (ignoreHidden && child.name.startsWith(".")) {
+                            continue
+                        }
+                        val relPath = if (prefix.isEmpty()) child.name else "$prefix/${child.name}"
+                        when {
+                            child.isFolder -> {
+                                folders[relPath] = child
+                                submitWalk(child.id, relPath)
+                            }
+                            child.isGoogleWorkspaceNative -> {
+                                skippedDocs += relPath
+                            }
+                            else -> {
+                                // If duplicate names exist on Drive, prefer the most recently modified
+                                files.compute(relPath) { _, existing ->
+                                    if (existing == null || child.modifiedTimeMs >= existing.modifiedTimeMs) {
+                                        child
+                                    } else {
+                                        existing
+                                    }
+                                }
+                            }
                         }
                     }
+                } catch (t: Throwable) {
+                    firstError.compareAndSet(null, t)
+                } finally {
+                    finishOne()
                 }
             }
         }
 
-        walk(rootFolderId, "")
-        return RemoteTreeSnapshot(files = files, folders = folders, skippedGoogleDocs = skippedDocs)
+        try {
+            submitWalk(rootFolderId, "")
+            synchronized(monitor) {
+                while (pending.get() > 0) {
+                    monitor.wait()
+                }
+            }
+            firstError.get()?.let { err ->
+                if (err is IOException) throw err
+                if (err is RuntimeException) throw err
+                throw IOException("掃描雲端資料夾失敗: ${err.message}", err)
+            }
+            return RemoteTreeSnapshot(
+                files = HashMap(files),
+                folders = HashMap(folders),
+                skippedGoogleDocs = ArrayList(skippedDocs)
+            )
+        } finally {
+            executor.shutdownNow()
+        }
     }
 
     fun createFolder(accessToken: String, name: String, parentId: String): DriveFileItem {
@@ -164,8 +229,9 @@ class GoogleDriveClient {
     }
 
     /**
-     * Uploads a new file or updates an existing file using Google Drive resumable upload,
-     * streaming directly from disk to keep memory usage low and preserving modifiedTime.
+     * Uploads a new file or updates an existing file.
+     * Small files (<= 5 MB) use a single-round-trip multipart/related upload;
+     * larger files use Google Drive resumable upload streaming directly from disk.
      */
     fun uploadFile(
         accessToken: String,
@@ -185,6 +251,83 @@ class GoogleDriveClient {
             }
         }
 
+        return if (localFile.length() <= MULTIPART_UPLOAD_THRESHOLD_BYTES) {
+            uploadFileMultipart(
+                accessToken = accessToken,
+                localFile = localFile,
+                mimeType = mimeType,
+                metadata = metadata,
+                existingFileId = existingFileId
+            )
+        } else {
+            uploadFileResumable(
+                accessToken = accessToken,
+                localFile = localFile,
+                mimeType = mimeType,
+                metadata = metadata,
+                existingFileId = existingFileId
+            )
+        }
+    }
+
+    private fun uploadFileMultipart(
+        accessToken: String,
+        localFile: File,
+        mimeType: String,
+        metadata: JSONObject,
+        existingFileId: String?
+    ): DriveFileItem {
+        val urlBuilder = if (existingFileId == null) {
+            "$UPLOAD_BASE/files".toHttpUrl().newBuilder()
+        } else {
+            "$UPLOAD_BASE/files/$existingFileId".toHttpUrl().newBuilder()
+        }
+        val url = urlBuilder
+            .addQueryParameter("uploadType", "multipart")
+            .addQueryParameter("fields", FILE_FIELDS)
+            .build()
+
+        val metadataPart = MultipartBody.Part.create(
+            Headers.headersOf("Content-Type", "application/json; charset=UTF-8"),
+            metadata.toString().toRequestBody(JSON_MEDIA_TYPE)
+        )
+        val filePart = MultipartBody.Part.create(
+            Headers.headersOf("Content-Type", mimeType),
+            localFile.asRequestBody(mimeType.toMediaType())
+        )
+        val multipartBody = MultipartBody.Builder()
+            .setType("multipart/related".toMediaType())
+            .addPart(metadataPart)
+            .addPart(filePart)
+            .build()
+
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $accessToken")
+        val req = if (existingFileId == null) {
+            reqBuilder.post(multipartBody).build()
+        } else {
+            reqBuilder.patch(multipartBody).build()
+        }
+
+        return executeWithRetry("上傳檔案") {
+            client.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    throwApiError("上傳檔案失敗", resp.code, bodyStr)
+                }
+                parseFileItem(JSONObject(bodyStr))
+            }
+        }
+    }
+
+    private fun uploadFileResumable(
+        accessToken: String,
+        localFile: File,
+        mimeType: String,
+        metadata: JSONObject,
+        existingFileId: String?
+    ): DriveFileItem {
         val initUrlBuilder = if (existingFileId == null) {
             "$UPLOAD_BASE/files".toHttpUrl().newBuilder()
         } else {
@@ -207,12 +350,14 @@ class GoogleDriveClient {
             initReqBuilder.patch(metadataBody).build()
         }
 
-        val uploadSessionUri = client.newCall(initReq).execute().use { resp ->
-            val bodyStr = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                throw IOException("初始化上傳失敗 (${resp.code}): ${extractApiError(bodyStr)}")
+        val uploadSessionUri = executeWithRetry("初始化上傳") {
+            client.newCall(initReq).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    throwApiError("初始化上傳失敗", resp.code, bodyStr)
+                }
+                resp.header("Location") ?: throw IOException("Drive API 未回傳上傳位址 (Location)")
             }
-            resp.header("Location") ?: throw IOException("Drive API 未回傳上傳位址 (Location)")
         }
 
         val fileBody = object : RequestBody() {
@@ -231,12 +376,14 @@ class GoogleDriveClient {
             .put(fileBody)
             .build()
 
-        client.newCall(uploadReq).execute().use { resp ->
-            val bodyStr = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                throw IOException("上傳檔案失敗 (${resp.code}): ${extractApiError(bodyStr)}")
+        return executeWithRetry("上傳檔案") {
+            client.newCall(uploadReq).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    throwApiError("上傳檔案失敗", resp.code, bodyStr)
+                }
+                parseFileItem(JSONObject(bodyStr))
             }
-            return parseFileItem(JSONObject(bodyStr))
         }
     }
 
@@ -259,15 +406,16 @@ class GoogleDriveClient {
             .build()
 
         try {
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    val err = resp.body?.string().orEmpty()
-                    throw IOException("下載檔案失敗 (${resp.code}): ${extractApiError(err)}")
-                }
-                val body = resp.body ?: throw IOException("下載回傳內容為空")
-                FileOutputStream(tempFile).use { out ->
-                    body.byteStream().copyTo(out, bufferSize = 64 * 1024)
-                    out.fd.sync()
+            executeWithRetry("下載檔案") {
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val err = resp.body?.string().orEmpty()
+                        throwApiError("下載檔案失敗", resp.code, err)
+                    }
+                    val body = resp.body ?: throw IOException("下載回傳內容為空")
+                    FileOutputStream(tempFile).use { out ->
+                        body.byteStream().copyTo(out, bufferSize = 64 * 1024)
+                    }
                 }
             }
 
@@ -310,12 +458,55 @@ class GoogleDriveClient {
             .header("Authorization", "Bearer $accessToken")
             .get()
             .build()
-        client.newCall(req).execute().use { resp ->
-            val bodyStr = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                throw IOException("Drive API 錯誤 (${resp.code}): ${extractApiError(bodyStr)}")
+        return executeWithRetry("Drive API GET") {
+            client.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    throwApiError("Drive API 錯誤", resp.code, bodyStr)
+                }
+                JSONObject(bodyStr)
             }
-            return JSONObject(bodyStr)
+        }
+    }
+
+    private fun throwApiError(prefix: String, code: Int, bodyStr: String): Nothing {
+        val msg = "$prefix ($code): ${extractApiError(bodyStr)}"
+        if (isRetryableResponse(code, bodyStr)) {
+            throw RetryableDriveException(code, msg)
+        }
+        throw IOException(msg)
+    }
+
+    private fun isRetryableResponse(code: Int, bodyStr: String): Boolean {
+        if (code == 429 || code == 500 || code == 502 || code == 503 || code == 504) {
+            return true
+        }
+        if (code == 403) {
+            val lower = bodyStr.lowercase()
+            return lower.contains("userratelimitexceeded") || lower.contains("ratelimitexceeded")
+        }
+        return false
+    }
+
+    private fun <T> executeWithRetry(operation: String, block: () -> T): T {
+        var attempt = 0
+        while (true) {
+            try {
+                return block()
+            } catch (e: RetryableDriveException) {
+                if (attempt >= MAX_RETRIES) {
+                    throw e
+                }
+                val baseDelayMs = BASE_RETRY_DELAY_MS * (1L shl attempt)
+                val jitterMs = Random.nextLong(0L, 300L)
+                try {
+                    Thread.sleep(baseDelayMs + jitterMs)
+                } catch (ie: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw IOException("$operation 已中斷", ie)
+                }
+                attempt++
+            }
         }
     }
 
@@ -345,6 +536,10 @@ class GoogleDriveClient {
         private const val API_BASE = "https://www.googleapis.com/drive/v3"
         private const val UPLOAD_BASE = "https://www.googleapis.com/upload/drive/v3"
         private const val FILE_FIELDS = "id,name,mimeType,modifiedTime,size,md5Checksum,parents,trashed"
+        private const val MULTIPART_UPLOAD_THRESHOLD_BYTES = 5L * 1024L * 1024L
+        private const val LIST_CONCURRENCY = 6
+        private const val MAX_RETRIES = 4
+        private const val BASE_RETRY_DELAY_MS = 500L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         fun formatRfc3339(epochMillis: Long): String {

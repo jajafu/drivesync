@@ -22,8 +22,12 @@ import java.io.File
 import java.io.FileInputStream
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
+import java.util.Collections
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.atomic.AtomicInteger
 
 data class SyncRunResult(
     val status: String,
@@ -195,47 +199,83 @@ class SyncEngine(
             previousEntries = prevEntries
         )
 
-        var uploaded = 0
-        var downloaded = 0
-        var deleted = 0
-        var conflicts = 0
-        var errors = 0
+        val uploaded = AtomicInteger(0)
+        val downloaded = AtomicInteger(0)
+        val deleted = AtomicInteger(0)
+        val conflicts = AtomicInteger(0)
+        val errors = AtomicInteger(0)
 
+        val recordOnlyActions = actions.filterIsInstance<SyncAction.RecordAlreadySynced>()
         val activeActions = actions.filterNot { it is SyncAction.RecordAlreadySynced }
         val totalWork = activeActions.size
-        var completedWork = 0
+        val completedWork = AtomicInteger(0)
+        val threadSafeDetails = Collections.synchronizedList(mutableListOf<String>())
+        val dbLock = Any()
 
-        for (action in actions) {
+        for (action in recordOnlyActions) {
+            try {
+                repository.upsertSyncedEntry(
+                    SyncedEntry(
+                        taskId = task.id,
+                        relativePath = action.relativePath,
+                        isFolder = false,
+                        remoteFileId = action.remoteFileId,
+                        lastLocalModifiedMs = action.localModifiedMs,
+                        lastLocalSize = action.localSize,
+                        lastRemoteModifiedMs = action.remoteModifiedMs,
+                        lastRemoteMd5 = action.remoteMd5,
+                        lastSyncedAtMs = System.currentTimeMillis()
+                    )
+                )
+            } catch (e: Exception) {
+                errors.incrementAndGet()
+                threadSafeDetails += "! 失敗 (${action.relativePath}): ${e.localizedMessage ?: e.javaClass.simpleName}"
+            }
+        }
+
+        // Pre-create remote parent folders sequentially before parallel uploads
+        // to avoid race conditions that create duplicate folders on Google Drive.
+        val resolvedParentIds = mutableMapOf<String, String>()
+        for (action in activeActions) {
+            if (action is SyncAction.UploadNew || action is SyncAction.ResolveConflictKeepBoth) {
+                val localFile = File(localRoot, action.relativePath)
+                if (action is SyncAction.ResolveConflictKeepBoth && !localFile.exists()) {
+                    continue
+                }
+                try {
+                    val parentId = ensureRemoteParentFolder(
+                        token = token,
+                        rootFolderId = task.remoteId,
+                        relativePath = action.relativePath,
+                        folderCache = remoteFolders
+                    )
+                    resolvedParentIds[action.relativePath] = parentId
+                } catch (e: Exception) {
+                    // Fallback: worker will report error if parent is missing
+                    threadSafeDetails += "! 建立雲端資料夾失敗 (${action.relativePath}): ${e.localizedMessage ?: e.javaClass.simpleName}"
+                }
+            }
+        }
+
+        fun runAction(action: SyncAction) {
             try {
                 when (action) {
-                    is SyncAction.RecordAlreadySynced -> {
-                        repository.upsertSyncedEntry(
-                            SyncedEntry(
-                                taskId = task.id,
-                                relativePath = action.relativePath,
-                                isFolder = false,
-                                remoteFileId = action.remoteFileId,
-                                lastLocalModifiedMs = action.localModifiedMs,
-                                lastLocalSize = action.localSize,
-                                lastRemoteModifiedMs = action.remoteModifiedMs,
-                                lastRemoteMd5 = action.remoteMd5,
-                                lastSyncedAtMs = System.currentTimeMillis()
-                            )
-                        )
-                    }
+                    is SyncAction.RecordAlreadySynced -> Unit
 
                     is SyncAction.UploadNew -> {
-                        completedWork++
+                        val done = completedWork.incrementAndGet()
                         repository.setActiveProgress(
-                            SyncProgress(task.id, task.name, "上傳 ${action.relativePath}", completedWork, totalWork)
+                            SyncProgress(task.id, task.name, "上傳 ${action.relativePath}", done, totalWork)
                         )
                         val localFile = File(localRoot, action.relativePath)
-                        val parentId = ensureRemoteParentFolder(
-                            token = token,
-                            rootFolderId = task.remoteId,
-                            relativePath = action.relativePath,
-                            folderCache = remoteFolders
-                        )
+                        val parentId = resolvedParentIds[action.relativePath] ?: synchronized(remoteFolders) {
+                            ensureRemoteParentFolder(
+                                token = token,
+                                rootFolderId = task.remoteId,
+                                relativePath = action.relativePath,
+                                folderCache = remoteFolders
+                            )
+                        }
                         val uploadedItem = driveClient.uploadFile(
                             accessToken = token,
                             localFile = localFile,
@@ -243,15 +283,17 @@ class SyncEngine(
                             parentId = parentId,
                             existingFileId = null
                         )
-                        recordSynced(task.id, action.relativePath, localFile, uploadedItem)
-                        uploaded++
-                        details += "↑ 上傳新增: ${action.relativePath}"
+                        synchronized(dbLock) {
+                            recordSynced(task.id, action.relativePath, localFile, uploadedItem)
+                        }
+                        uploaded.incrementAndGet()
+                        threadSafeDetails += "↑ 上傳新增: ${action.relativePath}"
                     }
 
                     is SyncAction.UploadUpdate -> {
-                        completedWork++
+                        val done = completedWork.incrementAndGet()
                         repository.setActiveProgress(
-                            SyncProgress(task.id, task.name, "更新雲端 ${action.relativePath}", completedWork, totalWork)
+                            SyncProgress(task.id, task.name, "更新雲端 ${action.relativePath}", done, totalWork)
                         )
                         val localFile = File(localRoot, action.relativePath)
                         val uploadedItem = driveClient.uploadFile(
@@ -261,80 +303,92 @@ class SyncEngine(
                             parentId = null,
                             existingFileId = action.remoteFileId
                         )
-                        recordSynced(task.id, action.relativePath, localFile, uploadedItem)
-                        uploaded++
-                        details += "↑ 上傳更新: ${action.relativePath}"
+                        synchronized(dbLock) {
+                            recordSynced(task.id, action.relativePath, localFile, uploadedItem)
+                        }
+                        uploaded.incrementAndGet()
+                        threadSafeDetails += "↑ 上傳更新: ${action.relativePath}"
                     }
 
                     is SyncAction.DownloadNew -> {
-                        completedWork++
+                        val done = completedWork.incrementAndGet()
                         repository.setActiveProgress(
-                            SyncProgress(task.id, task.name, "下載 ${action.relativePath}", completedWork, totalWork)
+                            SyncProgress(task.id, task.name, "下載 ${action.relativePath}", done, totalWork)
                         )
                         val destFile = File(localRoot, action.relativePath)
                         driveClient.downloadFile(token, action.remoteFileId, destFile, action.remoteModifiedMs)
                         val remoteItem = remoteTree.files[action.relativePath]
                         if (remoteItem != null) {
-                            recordSynced(task.id, action.relativePath, destFile, remoteItem)
+                            synchronized(dbLock) {
+                                recordSynced(task.id, action.relativePath, destFile, remoteItem)
+                            }
                         }
-                        downloaded++
-                        details += "↓ 下載新增: ${action.relativePath}"
+                        downloaded.incrementAndGet()
+                        threadSafeDetails += "↓ 下載新增: ${action.relativePath}"
                     }
 
                     is SyncAction.DownloadUpdate -> {
-                        completedWork++
+                        val done = completedWork.incrementAndGet()
                         repository.setActiveProgress(
-                            SyncProgress(task.id, task.name, "更新手機 ${action.relativePath}", completedWork, totalWork)
+                            SyncProgress(task.id, task.name, "更新手機 ${action.relativePath}", done, totalWork)
                         )
                         val destFile = File(localRoot, action.relativePath)
                         driveClient.downloadFile(token, action.remoteFileId, destFile, action.remoteModifiedMs)
                         val remoteItem = remoteTree.files[action.relativePath]
                         if (remoteItem != null) {
-                            recordSynced(task.id, action.relativePath, destFile, remoteItem)
+                            synchronized(dbLock) {
+                                recordSynced(task.id, action.relativePath, destFile, remoteItem)
+                            }
                         }
-                        downloaded++
-                        details += "↓ 下載覆蓋: ${action.relativePath}"
+                        downloaded.incrementAndGet()
+                        threadSafeDetails += "↓ 下載覆蓋: ${action.relativePath}"
                     }
 
                     is SyncAction.DeleteLocal -> {
-                        completedWork++
+                        val done = completedWork.incrementAndGet()
                         repository.setActiveProgress(
-                            SyncProgress(task.id, task.name, "刪除本地 ${action.relativePath}", completedWork, totalWork)
+                            SyncProgress(task.id, task.name, "刪除本地 ${action.relativePath}", done, totalWork)
                         )
                         val localFile = File(localRoot, action.relativePath)
                         if (!localFile.exists() || localFile.delete()) {
-                            repository.deleteSyncedEntry(task.id, action.relativePath)
-                            deleted++
-                            details += "✕ 刪除本地: ${action.relativePath}"
+                            synchronized(dbLock) {
+                                repository.deleteSyncedEntry(task.id, action.relativePath)
+                            }
+                            deleted.incrementAndGet()
+                            threadSafeDetails += "✕ 刪除本地: ${action.relativePath}"
                         }
                     }
 
                     is SyncAction.TrashRemote -> {
-                        completedWork++
+                        val done = completedWork.incrementAndGet()
                         repository.setActiveProgress(
-                            SyncProgress(task.id, task.name, "移至雲端垃圾桶 ${action.relativePath}", completedWork, totalWork)
+                            SyncProgress(task.id, task.name, "移至雲端垃圾桶 ${action.relativePath}", done, totalWork)
                         )
                         driveClient.trashFile(token, action.remoteFileId)
-                        repository.deleteSyncedEntry(task.id, action.relativePath)
-                        deleted++
-                        details += "✕ 雲端移至垃圾桶: ${action.relativePath}"
+                        synchronized(dbLock) {
+                            repository.deleteSyncedEntry(task.id, action.relativePath)
+                        }
+                        deleted.incrementAndGet()
+                        threadSafeDetails += "✕ 雲端移至垃圾桶: ${action.relativePath}"
                     }
 
                     is SyncAction.ResolveConflictKeepBoth -> {
-                        completedWork++
+                        val done = completedWork.incrementAndGet()
                         repository.setActiveProgress(
-                            SyncProgress(task.id, task.name, "處理衝突 ${action.relativePath}", completedWork, totalWork)
+                            SyncProgress(task.id, task.name, "處理衝突 ${action.relativePath}", done, totalWork)
                         )
                         val localFile = File(localRoot, action.relativePath)
                         val conflictFile = buildConflictCopyFile(localFile)
                         if (localFile.exists()) {
                             localFile.copyTo(conflictFile, overwrite = true)
-                            val parentId = ensureRemoteParentFolder(
-                                token = token,
-                                rootFolderId = task.remoteId,
-                                relativePath = action.relativePath,
-                                folderCache = remoteFolders
-                            )
+                            val parentId = resolvedParentIds[action.relativePath] ?: synchronized(remoteFolders) {
+                                ensureRemoteParentFolder(
+                                    token = token,
+                                    rootFolderId = task.remoteId,
+                                    relativePath = action.relativePath,
+                                    folderCache = remoteFolders
+                                )
+                            }
                             val uploadedConflict = driveClient.uploadFile(
                                 accessToken = token,
                                 localFile = conflictFile,
@@ -343,23 +397,48 @@ class SyncEngine(
                                 existingFileId = null
                             )
                             val conflictRelPath = conflictFile.relativeTo(localRoot).path.replace('\\', '/')
-                            recordSynced(task.id, conflictRelPath, conflictFile, uploadedConflict)
-                            uploaded++
+                            synchronized(dbLock) {
+                                recordSynced(task.id, conflictRelPath, conflictFile, uploadedConflict)
+                            }
+                            uploaded.incrementAndGet()
                         }
                         driveClient.downloadFile(token, action.remoteFileId, localFile, action.remoteModifiedMs)
                         val remoteItem = remoteTree.files[action.relativePath]
                         if (remoteItem != null) {
-                            recordSynced(task.id, action.relativePath, localFile, remoteItem)
+                            synchronized(dbLock) {
+                                recordSynced(task.id, action.relativePath, localFile, remoteItem)
+                            }
                         }
-                        downloaded++
-                        conflicts++
-                        details += "⚠ 衝突保留兩份: ${action.relativePath} → ${conflictFile.name}"
+                        downloaded.incrementAndGet()
+                        conflicts.incrementAndGet()
+                        threadSafeDetails += "⚠ 衝突保留兩份: ${action.relativePath} → ${conflictFile.name}"
                     }
                 }
             } catch (e: Exception) {
-                errors++
-                details += "! 失敗 (${action.relativePath}): ${e.localizedMessage ?: e.javaClass.simpleName}"
+                errors.incrementAndGet()
+                threadSafeDetails += "! 失敗 (${action.relativePath}): ${e.localizedMessage ?: e.javaClass.simpleName}"
             }
+        }
+
+        if (activeActions.size <= 1) {
+            activeActions.forEach { runAction(it) }
+        } else {
+            val workerCount = minOf(TRANSFER_CONCURRENCY, activeActions.size)
+            val executor = Executors.newFixedThreadPool(workerCount)
+            try {
+                val futures: List<Future<*>> = activeActions.map { action ->
+                    executor.submit { runAction(action) }
+                }
+                for (future in futures) {
+                    future.get()
+                }
+            } finally {
+                executor.shutdownNow()
+            }
+        }
+
+        synchronized(threadSafeDetails) {
+            details += threadSafeDetails
         }
 
         // Clean up stale entries that no longer exist on either side
@@ -370,9 +449,14 @@ class SyncEngine(
             }
         }
 
-        val status = if (errors == 0) "SUCCESS" else "PARTIAL"
-        val summary = buildSummary(uploaded, downloaded, deleted, conflicts, errors)
-        return SyncRunResult(status, uploaded, downloaded, deleted, conflicts, summary)
+        val finalUploaded = uploaded.get()
+        val finalDownloaded = downloaded.get()
+        val finalDeleted = deleted.get()
+        val finalConflicts = conflicts.get()
+        val finalErrors = errors.get()
+        val status = if (finalErrors == 0) "SUCCESS" else "PARTIAL"
+        val summary = buildSummary(finalUploaded, finalDownloaded, finalDeleted, finalConflicts, finalErrors)
+        return SyncRunResult(status, finalUploaded, finalDownloaded, finalDeleted, finalConflicts, summary)
     }
 
     private fun syncSingleFileTask(
@@ -660,5 +744,9 @@ class SyncEngine(
         val network = cm.activeNetwork ?: return false
         val caps = cm.getNetworkCapabilities(network) ?: return false
         return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+    }
+
+    companion object {
+        private const val TRANSFER_CONCURRENCY = 4
     }
 }
