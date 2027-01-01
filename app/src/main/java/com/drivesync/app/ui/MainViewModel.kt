@@ -52,6 +52,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val isSignedIn = app.authManager.isSignedIn
     val accountInfo = app.authManager.accountInfo
     val wirelessDebugState = app.wirelessDebugRecorder.state
+    val ignoreHiddenFiles = app.preferences.ignoreHiddenFiles
 
     private val _consentPendingIntent = MutableSharedFlow<PendingIntent>(extraBufferCapacity = 1)
     val consentPendingIntent: SharedFlow<PendingIntent> = _consentPendingIntent.asSharedFlow()
@@ -330,6 +331,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             statusText = "已重設為預設通道"
         )
         showMessage("已還原預設更新通道")
+    }
+
+    fun setIgnoreHiddenFiles(ignore: Boolean) {
+        app.preferences.setIgnoreHiddenFiles(ignore)
     }
 
     fun setWirelessDebugEnabled(enabled: Boolean) {

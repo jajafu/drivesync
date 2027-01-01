@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import com.drivesync.app.auth.GoogleDriveAuthManager
+import com.drivesync.app.data.AppPreferences
 import com.drivesync.app.data.DriveFileItem
 import com.drivesync.app.data.SyncLogEntry
 import com.drivesync.app.data.SyncProgress
@@ -38,7 +39,8 @@ class SyncEngine(
     private val repository: SyncRepository,
     private val authManager: GoogleDriveAuthManager,
     private val driveClient: GoogleDriveClient,
-    private val wirelessDebugRecorder: WirelessDebugPortRecorder? = null
+    private val wirelessDebugRecorder: WirelessDebugPortRecorder? = null,
+    private val appPreferences: AppPreferences? = null
 ) {
     private val syncMutex = Mutex()
 
@@ -161,11 +163,13 @@ class SyncEngine(
             throw IllegalStateException("本地路徑不是資料夾：${task.localPath}")
         }
 
+        val ignoreHidden = appPreferences?.isIgnoreHiddenFiles() ?: true
+
         repository.setActiveProgress(SyncProgress(task.id, task.name, "掃描手機檔案中...", 0, 0))
-        val localMap = scanLocalFolder(localRoot)
+        val localMap = scanLocalFolder(localRoot, ignoreHidden)
 
         repository.setActiveProgress(SyncProgress(task.id, task.name, "掃描 Google Drive 中...", 0, 0))
-        val remoteTree = driveClient.listTreeRecursive(token, task.remoteId)
+        val remoteTree = driveClient.listTreeRecursive(token, task.remoteId, ignoreHidden)
         val remoteFolders = remoteTree.folders.toMutableMap()
         if (remoteTree.skippedGoogleDocs.isNotEmpty()) {
             details += "已略過 ${remoteTree.skippedGoogleDocs.size} 個 Google 線上文件 (Docs/Sheets/Slides)"
@@ -575,25 +579,15 @@ class SyncEngine(
         )
     }
 
-    private fun scanLocalFolder(root: File): Map<String, LocalFileSnapshot> {
-        val map = mutableMapOf<String, LocalFileSnapshot>()
-        root.walkTopDown()
-            .onEnter { dir -> !dir.name.startsWith(".trashed") }
-            .forEach { file ->
-                if (!file.isFile) return@forEach
-                val name = file.name
-                if (name.endsWith(".drivesync.tmp") || name == ".DS_Store" || name == "Thumbs.db") {
-                    return@forEach
-                }
-                val relPath = file.relativeTo(root).path.replace('\\', '/')
-                map[relPath] = LocalFileSnapshot(
-                    relativePath = relPath,
-                    size = file.length(),
-                    modifiedMs = file.lastModified(),
-                    md5Provider = { computeMd5(file) }
-                )
-            }
-        return map
+    private fun scanLocalFolder(root: File, ignoreHidden: Boolean): Map<String, LocalFileSnapshot> {
+        return collectLocalFolderFiles(root, ignoreHidden) { file ->
+            LocalFileSnapshot(
+                relativePath = file.relativeTo(root).path.replace('\\', '/'),
+                size = file.length(),
+                modifiedMs = file.lastModified(),
+                md5Provider = { computeMd5(file) }
+            )
+        }
     }
 
     private fun buildConflictCopyFile(original: File): File {

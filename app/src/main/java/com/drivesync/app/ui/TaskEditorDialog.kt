@@ -43,6 +43,7 @@ fun TaskEditorDialog(
     viewModel: MainViewModel,
     initialTask: SyncTask?,
     isSignedIn: Boolean,
+    ignoreHiddenFiles: Boolean = true,
     onDismiss: () -> Unit,
     onSave: (SyncTask) -> Unit
 ) {
@@ -295,6 +296,7 @@ fun TaskEditorDialog(
         LocalPathPickerDialog(
             targetType = targetType,
             initialPath = localPath,
+            ignoreHiddenFiles = ignoreHiddenFiles,
             onDismiss = { showLocalPicker = false },
             onSelected = { path ->
                 localPath = path

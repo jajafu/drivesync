@@ -101,7 +101,11 @@ class GoogleDriveClient {
         return result
     }
 
-    fun listTreeRecursive(accessToken: String, rootFolderId: String): RemoteTreeSnapshot {
+    fun listTreeRecursive(
+        accessToken: String,
+        rootFolderId: String,
+        ignoreHidden: Boolean = true
+    ): RemoteTreeSnapshot {
         val files = mutableMapOf<String, DriveFileItem>()
         val folders = mutableMapOf<String, DriveFileItem>()
         val skippedDocs = mutableListOf<String>()
@@ -109,6 +113,9 @@ class GoogleDriveClient {
         fun walk(parentId: String, prefix: String) {
             val children = listChildren(accessToken, parentId)
             for (child in children) {
+                if (ignoreHidden && child.name.startsWith(".")) {
+                    continue
+                }
                 val relPath = if (prefix.isEmpty()) child.name else "$prefix/${child.name}"
                 when {
                     child.isFolder -> {

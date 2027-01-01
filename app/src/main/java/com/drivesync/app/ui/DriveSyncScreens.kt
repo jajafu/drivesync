@@ -109,6 +109,7 @@ fun DriveSyncRootScreen(
     val isAuthBusy by viewModel.isAuthBusy.collectAsState()
     val updateState by viewModel.updateState.collectAsState()
     val wirelessDebugState by viewModel.wirelessDebugState.collectAsState()
+    val ignoreHiddenFiles by viewModel.ignoreHiddenFiles.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
     var selectedTab by remember { mutableIntStateOf(0) }
@@ -215,6 +216,7 @@ fun DriveSyncRootScreen(
                     permissionStatus = permissionStatus,
                     updateState = updateState,
                     wirelessDebugState = wirelessDebugState,
+                    ignoreHiddenFiles = ignoreHiddenFiles,
                     onRequestAllFilesAccess = onRequestAllFilesAccess,
                     onRequestNotificationPermission = onRequestNotificationPermission,
                     onRequestIgnoreBatteryOptimization = onRequestIgnoreBatteryOptimization
@@ -228,6 +230,7 @@ fun DriveSyncRootScreen(
             viewModel = viewModel,
             initialTask = null,
             isSignedIn = isSignedIn,
+            ignoreHiddenFiles = ignoreHiddenFiles,
             onDismiss = { showCreateDialog = false },
             onSave = { task ->
                 viewModel.saveTask(task)
@@ -241,6 +244,7 @@ fun DriveSyncRootScreen(
             viewModel = viewModel,
             initialTask = task,
             isSignedIn = isSignedIn,
+            ignoreHiddenFiles = ignoreHiddenFiles,
             onDismiss = { editingTask = null },
             onSave = { updated ->
                 viewModel.saveTask(updated)
@@ -742,6 +746,7 @@ private fun SettingsTab(
     permissionStatus: PermissionStatusState,
     updateState: UpdateUiState,
     wirelessDebugState: WirelessDebugState,
+    ignoreHiddenFiles: Boolean,
     onRequestAllFilesAccess: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onRequestIgnoreBatteryOptimization: () -> Unit
@@ -845,6 +850,38 @@ private fun SettingsTab(
                     actionLabel = "設定",
                     onAction = onRequestIgnoreBatteryOptimization
                 )
+            }
+        }
+
+        // 2.2 Sync preferences card
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("同步選項", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "忽略隱藏檔案與資料夾",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = "自動略過以點（.）開頭的隱藏資料夾與檔案，不進行上傳或下載",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(
+                        checked = ignoreHiddenFiles,
+                        onCheckedChange = { viewModel.setIgnoreHiddenFiles(it) }
+                    )
+                }
             }
         }
 

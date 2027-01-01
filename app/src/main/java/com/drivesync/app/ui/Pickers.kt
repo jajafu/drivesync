@@ -50,6 +50,7 @@ import java.io.File
 fun LocalPathPickerDialog(
     targetType: TargetType,
     initialPath: String,
+    ignoreHiddenFiles: Boolean = true,
     onDismiss: () -> Unit,
     onSelected: (String) -> Unit
 ) {
@@ -70,10 +71,10 @@ fun LocalPathPickerDialog(
     var showCreateFolder by remember { mutableStateOf(false) }
     var newFolderName by remember { mutableStateOf("") }
 
-    val entries = remember(currentDir, refreshTrigger) {
+    val entries = remember(currentDir, refreshTrigger, ignoreHiddenFiles) {
         val children = currentDir.listFiles()?.toList().orEmpty()
         children
-            .filter { !it.name.startsWith(".") }
+            .filter { !ignoreHiddenFiles || !it.name.startsWith(".") }
             .sortedWith(compareBy<File> { !it.isDirectory }.thenBy { it.name.lowercase() })
     }
 
